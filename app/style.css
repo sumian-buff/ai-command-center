@@ -198,6 +198,10 @@ body.cool .dots i.has-v { background: var(--v-color-cool, var(--ink-muted)); opa
 .p-rename { flex: 1; min-width: 0; font: inherit; font-weight: 700; border: 1px solid var(--accent-main); border-radius: 4px; padding: 1px 4px; background: var(--card-bg); color: var(--ink-main); outline: none; }
 .p-sub { display: flex; justify-content: space-between; align-items: center; padding: 0 8px 4px 37px; font-size: 11px; }
 .p-runs { margin-left: 14px; padding-left: 6px; border-left: 1.5px solid var(--line-soft); display: flex; flex-direction: column; gap: 2px; }
+.p-more { border: 0; background: none; text-align: left; padding: 4px 8px; font: inherit; font-size: 11.5px; color: var(--ink-muted); cursor: pointer; border-radius: 6px; }
+.p-more:hover { color: var(--ink-main); background: var(--card-hover); }
+.run.folded { opacity: .62; }
+.run.folded:hover { opacity: 1; }
 #runs .run.child { padding: 6px 8px 6px 10px; }
 #runs .run.child .run-title { font-size: 12px; font-weight: 600; }
 #runs .run.child.on::before { top: 6px; bottom: 6px; }

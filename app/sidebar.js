@@ -41,7 +41,7 @@
     // 清掉已经不存在的任务、空项目
     const before = JSON.stringify(layout.nodes);
     layout.nodes = layout.nodes.filter((n) => n.type !== 'run' || ids.has(n.id));
-    projects().forEach((p) => { p.runs = p.runs.filter((id) => ids.has(id)); });
+    projects().forEach((p) => { p.runs = p.runs.filter((id) => ids.has(id)); if (p.folded) p.folded = p.folded.filter((id) => p.runs.includes(id)); });
     layout.nodes = layout.nodes.filter((n) => n.type !== 'project' || n.runs.length);
     if (JSON.stringify(layout.nodes) !== before) changed = true;
     // 新出现的任务：同一个项目的自动归组，其他放到最上面
@@ -83,21 +83,20 @@
   }
   const dotClass = (s) => ({ running: 'd-run', question: 'd-wait', blocked: 'd-block', done: 'd-done' }[s] || '');
   const STATUS_TEXT = { running: '运行中', question: '等你选择', blocked: '被阻碍', done: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断' };
+  // 小圆点只表示状态（选中与否颜色一致），是哪个助手放在鼠标悬停提示里
   function dotItem(a) {
     const stCls = dotClass(a.status);
     const v = window.consoleVendor ? window.consoleVendor.resolve(a) : null;
-    if (v && v.hasIdentity && v.styleVars) {
-      const tip = [v.name, STATUS_TEXT[a.status] || a.status].filter(Boolean).join(' · ');
-      return `<i class="has-v ${stCls}" style="${esc(v.styleVars)}"${tip ? ` title="${esc(tip)}"` : ''}></i>`;
-    }
-    return `<i class="${stCls}"></i>`;
+    const tip = [v && v.hasIdentity ? v.name : '', STATUS_TEXT[a.status] || a.status].filter(Boolean).join(' · ');
+    return `<i class="${stCls}"${tip ? ` title="${esc(tip)}"` : ''}></i>`;
   }
   const dots = (runIds) => runIds.flatMap((id) => (runsById[id] ? runsById[id].agents : [])).slice(0, 8).map(dotItem).join('');
 
   // ---------- 画出来 ----------
-  function actions(kind, id, node) {
+  function actions(kind, id, node, pid, folded) {
     const b = [];
     if (kind === 'child') {
+      b.push(`<button class="s-act ${folded ? 'on' : ''}" data-sact="${folded ? 'unfold' : 'fold'}" data-pid="${esc(pid || '')}" data-id="${esc(id)}" title="${folded ? '放回项目列表' : '收起这个任务（不删除）'}">${ICON.archive}</button>`);
       b.push(`<button class="s-act" data-sact="out" data-id="${esc(id)}" title="移出项目">${ICON.out}</button>`);
     } else {
       b.push(`<button class="s-act ${node.pinned ? 'on' : ''}" data-sact="pin" data-kind="${kind}" data-id="${esc(id)}" title="${node.pinned ? '取消置顶' : '置顶'}">${ICON.pin}</button>`);
@@ -107,7 +106,7 @@
     return `<span class="s-acts">${b.join('')}</span>`;
   }
 
-  function runRow(id, node, child, projectName) {
+  function runRow(id, node, child, projectName, pid, folded) {
     const r = runsById[id];
     if (!r) return '';
     const [cls, text] = stateOf([id]);
@@ -115,8 +114,8 @@
     // 在项目里时，去掉标题开头重复的项目名（「串串小铺：分享图放大」→「分享图放大」）
     let title = r.title;
     if (child && projectName && title.startsWith(projectName)) title = title.slice(projectName.length).replace(/^\s*[：:·\-—]\s*/, '') || r.title;
-    return `<div class="run ${sel ? 'on' : ''} ${child ? 'child' : ''}" data-run="${esc(id)}" draggable="true" data-drag="r:${esc(id)}" data-zone="${child ? 'child' : 'run'}" title="${esc(r.title)}">
-      <div class="run-top"><span class="run-title">${esc(title)}</span>${actions(child ? 'child' : 'r', id, node || {})}</div>
+    return `<div class="run ${sel ? 'on' : ''} ${child ? 'child' : ''} ${folded ? 'folded' : ''}" data-run="${esc(id)}" draggable="true" data-drag="r:${esc(id)}" data-zone="${child ? 'child' : 'run'}" title="${esc(r.title)}">
+      <div class="run-top"><span class="run-title">${esc(title)}</span>${actions(child ? 'child' : 'r', id, node || {}, pid, folded)}</div>
       <div class="run-sub"><span class="run-state ${cls}">${text}</span><span class="dots">${dots([id])}</span></div>
     </div>`;
   }
@@ -133,8 +132,31 @@
         <span class="p-count">${p.runs.length}</span>${actions('p', p.id, p)}
       </div>
       <div class="p-sub"><span class="run-state ${cls}">${text}</span><span class="dots">${dots(p.runs)}</span></div>
-      ${p.collapsed ? '' : `<div class="p-runs">${p.runs.map((id) => runRow(id, null, true, p.name)).join('')}</div>`}
+      ${p.collapsed ? '' : projectRuns(p)}
     </div>`;
+  }
+
+  // 项目里的任务：手动收起的、以及超过最新 5 个的已结束任务，收进「已收起」一行；
+  // 正在跑的、等你处理的、当前选中的永远显示
+  const KEEP_VISIBLE = 5;
+  function projectRuns(p) {
+    const folded = new Set(p.folded || []);
+    const active = (id) => {
+      const r = runsById[id]; if (!r) return false;
+      return hooks.selected() === id || r.running || r.attention;
+    };
+    const shown = [], hidden = [];
+    for (const id of p.runs) {
+      if (active(id)) { shown.push(id); continue; }
+      if (folded.has(id)) { hidden.push(id); continue; }
+      const plainShown = shown.filter((x) => !active(x)).length;
+      if (plainShown < KEEP_VISIBLE) shown.push(id); else hidden.push(id);
+    }
+    const rows = shown.map((id) => runRow(id, null, true, p.name, p.id, false)).join('');
+    if (!hidden.length) return `<div class="p-runs">${rows}</div>`;
+    const more = `<button class="p-more" data-pmore="${esc(p.id)}">${p.showFolded ? '▾' : '▸'} 已收起 ${hidden.length} 个早期任务</button>`;
+    const hiddenRows = p.showFolded ? hidden.map((id) => runRow(id, null, true, p.name, p.id, folded.has(id))).join('') : '';
+    return `<div class="p-runs">${rows}${more}${hiddenRows}</div>`;
   }
 
   const nodeHtml = (n) => (n.type === 'project' ? projectBlock(n) : runRow(n.id, n, false));
@@ -263,11 +285,19 @@
         const { sact, kind, id } = act.dataset;
         if (sact === 'delete') return doDelete(kind, id);
         if (sact === 'out') { const node = detachRun(id); layout.manual[id] = true; layout.nodes.unshift(node); save(); return hooks.refresh(); }
+        if (sact === 'fold' || sact === 'unfold') {
+          const p = topNode('p', act.dataset.pid); if (!p) return;
+          const set = new Set(p.folded || []);
+          if (sact === 'fold') set.add(id); else set.delete(id);
+          p.folded = [...set]; save(); return hooks.refresh();
+        }
         const node = topNode(kind, id); if (!node) return;
         if (sact === 'pin') { node.pinned = !node.pinned; if (node.pinned) node.archived = false; }
         if (sact === 'archive') { node.archived = !node.archived; if (node.archived) node.pinned = false; }
         save(); return hooks.refresh();
       }
+      const more = e.target.closest('[data-pmore]');
+      if (more) { e.stopPropagation(); const p = topNode('p', more.dataset.pmore); if (!p) return; p.showFolded = !p.showFolded; save(); return hooks.refresh(); }
       if (e.target.closest('[data-archtoggle]')) { e.stopPropagation(); layout.archivedOpen = !layout.archivedOpen; save(); return hooks.refresh(); }
       const head = e.target.closest('[data-phead]');
       if (head && !e.target.closest('.p-rename')) {
