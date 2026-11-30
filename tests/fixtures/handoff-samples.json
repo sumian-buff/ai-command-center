@@ -1,0 +1,17 @@
+{
+  "20261126-gen-test": {
+    "delivery": "19 个交付文件已全部保存",
+    "handoff": "提交可交给 Claude。"
+  },
+  "20261126-style-wall": {
+    "delivery": "生成脚本和网页都已保存。",
+    "handoff": "请双击风格墙网页，试一下看大图、点喜欢、刷新和导出。"
+  },
+  "20261122-xhs-research": {
+    "blocked": "浏览器助手连接你的 Chrome 浏览器时超时（等待远程调试连接授权超过 1 分钟未响应），暂时无法操作你的 Chrome 打开小红书 Builder Hub 页面。",
+    "childEvent": {"ts":"2026-11-23T05:41:50.578Z","type":"blocked","text":"被阻碍，子助手尚未回报"}
+  },
+  "20261123-promo": {
+    "childEvent": {"ts":"2026-11-23T14:25:19.296Z","type":"blocked","text":"被阻碍，子助手尚未回报"}
+  }
+}

@@ -28,6 +28,8 @@ import { foldedNames, setFolded } from './fold.cjs';
 import { listAgents, setAgent, addCustomAgent, removeCustomAgent, commandResumeNotice } from './agents.cjs';
 import { deepseekSpec, createDeepseekEvents, deepseekBlockReason } from './deepseek.mjs';
 import { commandSpec, createCommandEvents } from './command.mjs';
+import { classifyReply } from './reply-status.cjs';
+import { resolveCompletedChildren } from './agy-child-status.cjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const RUNS = path.join(ROOT, 'runs');
@@ -87,10 +89,10 @@ function buildPrompt(agent, userPrompt, sites) {
   const lines = [
     '【给你的工作规则，请严格遵守】',
     '1. 用户不懂代码，会实时看你的进度。开始前先用一句中文说明你的计划；每开始一个新的小阶段，先用一句中文说明接下来要做什么、为什么。不要在说明里贴代码。',
-    '2. 遇到登录、权限、缺少插件或工具、需要 API key 这类阻碍时，不要换路线、不要改用别的数据源绕过去。直接在最后的回复里以「被阻碍：」开头，写明卡在哪里、需要用户做什么，然后结束。用户处理好后会让你继续。',
+    '2. 只有必须由用户本人登录、授权、安装缺少的工具或插件、提供 API key 或决定下一步时，才报告需要用户处理。遇到这类阻碍不要换路线或数据源，在最终回复中另起一段，以「被阻碍：」开头写明原因和需要用户做的事。有具体选项时按第 3 条。',
     '3. 需要用户做选择时，不要弹出提问窗口、不要使用任何提问工具。在最后的回复里单独写一行「需要你选择：」，下面每行一个选项，用 1. 2. 3. 编号并写清楚区别，然后结束，等用户回复。',
     '4. 除此之外，欢迎你主动补充和改进，但要在总结里说明你额外做了什么、为什么。',
-    '5. 最后用几句中文总结：做了什么、改了哪些文件、还有什么问题。',
+    '5. 最后用几句中文总结成果、改动的文件和遗留问题。总指挥可以接手的收尾照常记为完成，包括提交或合并代码、补回文件、在沙箱外运行脚本，以及沙箱打不开浏览器或 Electron、个别测试跑不了时的补验。在最终回复里单独写一段「交给总指挥：」，列清具体动作。',
   ];
   if (sites.length) lines.push(`6. 本任务的网站范围：${sites.join('、')}。超出范围的网站不要去。`);
   if (agent === 'agy') {
@@ -101,6 +103,7 @@ function buildPrompt(agent, userPrompt, sites) {
     lines.push('10. 每连接一次 Chrome，用户都要在 Chrome 弹窗里点一次「允许」，所以要尽量少连接：整个任务尽量只派一个浏览器子代理，后续步骤用 send_message 继续给同一个子代理下指令，不要每一步都新开子代理。不要在网页里运行脚本（evaluate_script 在无人值守模式下会被拒绝，子代理会因此失败），用页面快照、点击、填写、上传文件这类普通操作代替。连不上 Chrome 或连接超时时不要反复重试：以「被阻碍：」开头说明「请看一下 Chrome 有没有弹出允许远程调试的窗口，点允许后让我继续」，然后结束。');
   }
   if (['codex', 'dsh', 'command'].includes(agent)) lines.push('7. 不要执行 git commit / git push，提交由 Claude 负责。');
+  if (agent === 'codex') lines.push('Codex 在沙箱中不能 git commit 是预期情况，不要因此报被阻碍；需要提交时写入「交给总指挥：」一段。沙箱里也打不开 Electron 或浏览器窗口，不要尝试启动它们（会在用户屏幕上弹出崩溃提示）；需要看界面时，把检查步骤写成脚本，在「交给总指挥：」里请总指挥在沙箱外运行。');
   if (agent === 'claude') lines.push('7. 你是被派出来干活的助手：自己完成任务，不要再把活派给其他 agent，不要使用 AI指挥台的 dispatch.mjs，不要执行 git commit / git push。');
   return lines.join('\n') + '\n\n【任务】\n' + userPrompt;
 }
@@ -121,20 +124,6 @@ function describeCommand(cmd) {
   if (/Get-ChildItem|\bls\b|\bdir\b|\bfind\b/i.test(inner)) return '浏览文件夹';
   if (/\b(python|node)\b/i.test(inner)) return '运行脚本';
   return '运行了一条命令';
-}
-
-// ---------- 识别「需要你选择」的选项 ----------
-function parseChoices(text) {
-  const m = text.match(/需要你选择[:：]?\s*\n([\s\S]*)$/);
-  if (!m) return [];
-  const opts = [];
-  for (const line of m[1].split('\n')) {
-    const mm = line.match(/^\s*(?:[-*]\s*)?(\d+)[.、)）]\s*(.+?)\s*$/);
-    if (mm) opts.push(mm[2].replace(/\*\*/g, ''));
-    else if (opts.length && line.trim() === '') continue;
-    else if (opts.length) break;
-  }
-  return opts.slice(0, 8);
 }
 
 // ---------- 各个助手的启动方式 ----------
@@ -382,7 +371,6 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
   const children = isAgy ? createAgyChildren({ dir, meta, describeTool: describeAgyTool, writeJSON, cleanText }) : null;
   const pollTimer = isAgy ? setInterval(() => children.poll(), 500) : null;
   let agyResultStatus;
-  let unfinished = [];
   let agyStreaming = false;
   const onAgy = (ev) => {
     // 原始记录：流式回复逐字写入，工具调用写参数和结果
@@ -424,7 +412,6 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
       if (agyResultStatus !== 'SUCCESS') { lastError = `agy 结束状态：${agyResultStatus}`; emit('error', lastError); }
       if (r.response) children.handleStep({ step_type: 'agent_response' }, r.response);
       children.poll();
-      unfinished = children.runningNames();
     }
   };
 
@@ -509,7 +496,7 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
     meta.childPid = null;
     if (!stopped && (lastError || code !== 0)) {
       lastError ||= stderr.trim() || `程序提前退出（${code ?? '被中断'}）。`;
-      if (/^(?:被阻碍|需要你选择)[:：]/.test(stderr.trim())) finalText = stderr.trim();
+      if (classifyReply(stderr).status !== 'done') finalText = stderr.trim();
       finalText ||= lastError;
     }
   }
@@ -517,7 +504,7 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
   if (dsh) {
     if (stderr.trim()) raw(stderr.trim());
     lastError = dsh.error || lastError;
-    dshBlock = dsh.blocked || (!dsh.completed && deepseekBlockReason(lastError + '\n' + stderr));
+    if (!dsh.completed || lastError || code !== 0) dshBlock = dsh.blocked || deepseekBlockReason(lastError + '\n' + stderr);
     if (!stopped && !dsh.completed && !dshBlock && !lastError) {
       lastError = stderr.trim() ? short(stderr.trim(), 2000) : 'DeepSeek 退出前没有返回完整的本轮结果。';
     }
@@ -531,31 +518,26 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
     else if (browserSetup && !meta.convId) lastError = '启用浏览器后没有收到 agy 的对话编号。';
     if (lastError) emit('error', lastError);
   }
-  const missingReports = !stopped && agyResultStatus === 'SUCCESS' && unfinished.length > 0;
-  if (missingReports) {
-    const reason = '被阻碍：agy 已返回本轮结果，但以下子助手仍在运行，尚未收到回报：' + unfinished.join('、');
-    finalText = finalText ? reason + '\n\n' + finalText : reason;
-  }
-  const blocked = (custom ? /^\s*被阻碍[:：]/m : /被阻碍[:：]/).test(finalText);
-  const options = parseChoices(finalText);
-  const acceptReply = custom || (code === 0 && (!dsh || !lastError));
+  const reply = classifyReply(finalText);
+  const success = code === 0 && !lastError;
+  const explicitRequest = reply.status !== 'done' && (custom || (code === 0 && !dsh));
   if (stopped) meta.status = 'stopped';
-  else if (missingReports || dshBlock) meta.status = 'blocked';
-  else if (acceptReply && blocked) meta.status = 'blocked';
-  else if (acceptReply && options.length) meta.status = 'question';
-  else if (code === 0 && !lastError) meta.status = 'done';
+  else if (dshBlock) meta.status = 'blocked';
+  else if (success || explicitRequest) meta.status = reply.status;
   else meta.status = 'failed';
+  meta.endedAt = now();
   if (children) {
-    children.finish(meta.status === 'question' ? 'done' : meta.status);
     meta.childPid = null;
     if (browserSetup && meta.status === 'done') {
       meta.status = 'running';
+      meta.endedAt = null;
       emit('act', '浏览器已启用，准备发送任务');
       return 'ready';
     }
+    children.finish(meta.status);
   }
-  meta.options = meta.status === 'question' ? options : [];
-  meta.endedAt = now();
+  meta.options = meta.status === 'question' ? reply.options : [];
+  if (['done', 'blocked', 'question'].includes(meta.status) && reply.handoff) meta.handoff = reply.handoff;
   if (custom && meta.status === 'failed' && lastError) {
     const detail = short(lastError, 2000);
     if (!finalText.includes(detail)) finalText += '\n\n' + detail;
@@ -566,12 +548,14 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
   fs.writeFileSync(path.join(dir, 'result.md'), finalText || '（没有回复）');
 
   const label = { stopped: '已被你停止', blocked: '被阻碍，需要你处理', question: '等你做选择', done: '完成', failed: '失败' }[meta.status];
-  const evType = { done: 'done', blocked: 'blocked', question: 'question', stopped: 'stopped' }[meta.status] || 'error';
+  const evType = { done: meta.handoff ? 'handoff' : 'done', blocked: 'blocked', question: 'question', stopped: 'stopped' }[meta.status] || 'error';
   let evText = label;
-  if (meta.status === 'blocked') evText += '：' + short(finalText.replace(/^[\s\S]*?被阻碍[:：]/, '').trim(), 160);
-  if (meta.status === 'question') evText += '：' + options.map((o, i) => `${i + 1}. ${o}`).join('；');
+  if (evType === 'handoff') evText += '，有事交给总指挥：' + meta.handoff;
+  if (meta.status === 'blocked') evText += '：' + short(reply.blocked, 160);
+  if (meta.status === 'question') evText += '：' + meta.options.map((o, i) => `${i + 1}. ${o}`).join('；');
   const usage = custom ? COMMAND_USAGE_NOTICE : `累计约 ${meta.tokens || 0} token`;
-  const resumeNotice = custom && commandResumeNotice(agent, meta.convId);
+  // 只有需要用户回复时（被阻碍 / 等你选择）才提醒「不能接着对话」，正常完成时不打扰
+  const resumeNotice = custom && ['blocked', 'question'].includes(meta.status) && commandResumeNotice(agent, meta.convId);
   if (resumeNotice) appendLine(eventsFile, { ts: now(), type: 'say', text: resumeNotice });
   emit(evType, evText);
   meta.current = label;
@@ -579,6 +563,7 @@ async function runAgent(run, name, spec, agent, browserSetup = false) {
 
   console.log(`【${name}】${label}｜${usage}｜跑偏提醒 ${meta.warnings || 0} 次｜${resumeNotice || '对话编号 ' + (meta.convId || '无')}`);
   console.log(finalText);
+  if (meta.handoff) console.log(`\n【有事交给总指挥】\n${meta.handoff}`);
   return meta.status;
 }
 
@@ -679,7 +664,7 @@ async function cmdResume(a) {
   let msg = a['message-file'] ? fs.readFileSync(String(a['message-file']), 'utf8').replace(/^\uFEFF/, '') : String(a.text || '');
   msg = msg.trim() || '我已经处理好了，请从刚才中断的地方继续完成原来的任务。';
   // 提醒它沿用原来的工作规则
-  let wrapped = msg + '\n\n（请继续遵守最开始的工作规则：每个阶段用一句中文说明；遇到阻碍以「被阻碍：」开头说明；需要选择时写「需要你选择：」并列出编号选项；最后总结。）';
+  let wrapped = msg + '\n\n（继续按原规则用中文说明每个阶段。只有需要用户本人处理时才另起一段写「被阻碍：」；需要选择时写「需要你选择：」并列出编号选项。提交、合并或沙箱外补验属于预期收尾，照常完成，在总结后另起一段写「交给总指挥：」和具体动作。）';
   if (agent.kind === 'agy' && (meta.browser || a.browser)) wrapped += '\n（用浏览器时：每连接一次 Chrome 用户都要点一次「允许」，尽量沿用同一个浏览器子代理、用 send_message 继续下指令；不要在网页里运行脚本；连不上 Chrome 时不要反复重试，以「被阻碍：」开头请用户在 Chrome 弹窗里点允许。）';
   const spec = turnSpec(agent, meta, wrapped, true);
   appendLine(path.join(dir, 'events.jsonl'), { ts: now(), type: 'user', text: `你回复：${msg}` });
@@ -687,6 +672,7 @@ async function cmdResume(a) {
   fs.rmSync(path.join(dir, 'stop.flag'), { force: true });
   Object.assign(meta, { kind: agent.kind, status: 'running', pid: process.pid, childPid: null, current: '正在接着干活…', options: [] });
   delete meta.hidden; // 旧卡片接着干活了，重新回到监控墙上
+  delete meta.handoff;
   if (agent.kind === 'agy' && a.browser) meta.browser = true;
   writeJSON(path.join(dir, 'meta.json'), meta);
   const status = await dispatchTurn(run, meta, agent, wrapped, spec);
@@ -828,7 +814,7 @@ function cmdStep(a) {
   writeJSON(f, plan);
 }
 function cmdNote(a) { appendLine(path.join(RUNS, String(a.run), 'notes.jsonl'), { ts: now(), text: String(a.text || '') }); }
-function cmdStatus(a) {
+async function cmdStatus(a) {
   let runs = [];
   try { runs = fs.readdirSync(RUNS).filter((n) => fs.statSync(path.join(RUNS, n)).isDirectory()); } catch {}
   if (a.run) runs = runs.filter((r) => r === String(a.run));
@@ -840,20 +826,29 @@ function cmdStatus(a) {
     let names = [];
     try { names = fs.readdirSync(path.join(RUNS, r, 'agents')); } catch {}
     // 旧一轮用完、已收起的卡片只列名字，省得刷屏
-    const metas = names.map((n) => readJSON(path.join(agentDir(r, n), 'meta.json'), null)).filter(Boolean)
-      .map((m) => (m.status === 'running' && m.agent !== 'claude-session' && !alive(m.pid) ? { ...m, status: 'interrupted' } : m));
+    const metas = resolveCompletedChildren(names.map((n) => readJSON(path.join(agentDir(r, n), 'meta.json'), null)).filter(Boolean));
+    for (const m of metas) {
+      if (m.agent === 'claude-session' && m.status !== 'done') {
+        const { readSession } = await import('./app/transcript.js');
+        try { Object.assign(m, readSession(m)); } catch { /* 记录暂时读不到时仍可打开原会话。 */ }
+      } else if (m.status === 'running' && !alive(m.pid)) m.status = 'interrupted';
+    }
     const folded = foldedNames(metas);
     if (folded.size) console.log(`（已收起：${[...folded].join('、')}）`);
-    for (const n of names) {
-      const m = readJSON(path.join(agentDir(r, n), 'meta.json'), null);
-      if (!m) continue;
-      if (folded.has(m.parent || n)) continue;
-      if (m.agent === 'claude-session' && m.status !== 'done') { console.log(`- ${n}（Claude 侧边栏会话 ${m.sessionId}）进度请用 list_sessions / 打开会话查看`); continue; }
-      const st = m.status === 'running' && !alive(m.pid) ? '已中断' : NAMES[m.status] || m.status;
-      const evs = fs.existsSync(path.join(agentDir(r, n), 'events.jsonl'))
-        ? fs.readFileSync(path.join(agentDir(r, n), 'events.jsonl'), 'utf8').split('\n').filter(Boolean).slice(-3).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
-        : [];
-      console.log(`- ${n}（${m.agent}）${st}${m.handover ? '，用户在对话窗口接管过' : ''}｜现在：${m.current}`);
+    for (const m of metas) {
+      const n = m.name;
+      const handoff = m.handoff ? '｜有事交给总指挥：' + m.handoff : '';
+      if (folded.has(m.parent || n)) {
+        if (handoff) console.log(`- ${n}（已收起）${handoff}`);
+        continue;
+      }
+      if (m.agent === 'claude-session' && m.status !== 'done' && !m.transcript) { console.log(`- ${n}（Claude 侧边栏会话 ${m.sessionId}）进度请用 list_sessions / 打开会话查看`); continue; }
+      const st = NAMES[m.status] || (m.status === 'interrupted' ? '已中断' : m.status);
+      const file = path.join(agentDir(r, n), 'events.jsonl');
+      const evs = m.events?.slice(-3) || (fs.existsSync(file)
+        ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-3).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+        : []);
+      console.log(`- ${n}（${m.agent}）${st}${m.handover ? '，用户在对话窗口接管过' : ''}｜现在：${m.current}${handoff}`);
       for (const e of evs) console.log(`    ${e.ts.slice(11, 19)} [${e.type}] ${short(String(e.text).replace(/\n/g, ' '), 120)}`);
     }
   }

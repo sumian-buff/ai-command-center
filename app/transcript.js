@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { classifyReply } = require('../reply-status.cjs');
 
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const cache = new Map(); // 记录文件 -> { size, mtime, result }
@@ -40,19 +41,6 @@ function describeTool(name, inp, siteName) {
 }
 function hostOf(url) { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return String(url); } }
 
-function parseChoices(text) {
-  const m = text.match(/需要你选择[:：]?\s*\n([\s\S]*)$/);
-  if (!m) return [];
-  const opts = [];
-  for (const line of m[1].split('\n')) {
-    const mm = line.match(/^\s*(?:[-*]\s*)?(\d+)[.、)）]\s*(.+?)\s*$/);
-    if (mm) opts.push(mm[2].replace(/\*\*/g, ''));
-    else if (opts.length && line.trim() === '') continue;
-    else if (opts.length) break;
-  }
-  return opts.slice(0, 8);
-}
-
 // 找到这个会话的记录文件：在对应目录里，找启动时间之后、开头含有指挥台编号的那个
 function findTranscript(meta) {
   if (meta.transcript && fs.existsSync(meta.transcript)) return meta.transcript;
@@ -89,7 +77,7 @@ function readSession(meta) {
   if (!file) return { events: [{ ts: meta.startedAt, type: 'act', text: '等待 Claude 程序开始这个会话…' }], status: 'running', current: '等待会话开始', transcript: null };
   const st = fs.statSync(file);
   const hit = cache.get(file);
-  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs) return hit.result;
+  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs && Date.now() < hit.expires) return hit.result;
 
   const events = [];
   const raw = []; // 炫酷模式用的原始记录
@@ -97,6 +85,7 @@ function readSession(meta) {
   let lastTs = meta.startedAt;
   let lastKind = '';     // 最后一条有意义的记录：assistant-text / assistant-tool / user-text / tool-result
   let lastText = '';
+  let lastMessageId;
   let tokens = 0;
   let first = true;
   const lines = fs.readFileSync(file, 'utf8').split('\n');
@@ -122,9 +111,17 @@ function readSession(meta) {
     if (o.isSidechain) continue; // 子助手内部过程不逐条显示在大白话记录里
     if (o.type === 'assistant' && o.message && Array.isArray(o.message.content)) {
       if (o.message.usage) tokens += (o.message.usage.output_tokens || 0);
+      const sameReply = o.message.id && o.message.id === lastMessageId && lastKind === 'assistant-text';
+      const replyParts = sameReply ? [lastText] : [];
+      lastMessageId = o.message.id;
       for (const c of o.message.content) {
-        if (c.type === 'text' && c.text && c.text.trim()) { events.push({ ts, type: 'say', text: c.text.trim() }); lastKind = 'assistant-text'; lastText = c.text.trim(); lastTs = ts; }
+        if (c.type === 'text' && c.text && c.text.trim()) {
+          events.push({ ts, type: 'say', text: c.text.trim() });
+          replyParts.push(c.text.trim());
+          lastText = replyParts.join('\n\n'); lastKind = 'assistant-text'; lastTs = ts;
+        }
         else if (c.type === 'tool_use') {
+          replyParts.length = 0;
           const t = describeTool(c.name, c.input, (u) => hostOf(u));
           if (t) events.push({ ts, type: 'act', text: t });
           lastKind = 'assistant-tool'; lastTs = ts;
@@ -146,23 +143,24 @@ function readSession(meta) {
   // 推算状态：最后是它的文字回复、且安静了一会儿 = 这一轮说完了，在等你
   const quietMs = Date.now() - st.mtimeMs;
   let status = 'running';
-  let options = [];
-  if (lastKind === 'assistant-text' && quietMs > 8000) {
-    if (/被阻碍[:：]/.test(lastText)) status = 'blocked';
-    else if ((options = parseChoices(lastText)).length) status = 'question';
-    else status = 'done';
-  }
-  if (status === 'running' && quietMs > 15 * 60000) status = 'interrupted';
+  const reply = lastKind === 'assistant-text' && quietMs >= 8000 ? classifyReply(lastText) : null;
+  if (reply) status = reply.status;
+  else if (quietMs >= 15 * 60000) status = 'interrupted';
+  const options = status === 'question' ? reply.options : [];
+  const handoff = reply?.handoff || '';
   const current = { running: short((events.filter((e) => e.type === 'act' || e.type === 'say').pop() || {}).text || '工作中', 80), blocked: '被阻碍，需要你处理', question: '等你做选择', done: '这一轮完成了', interrupted: '很久没有动静' }[status];
-  if (status === 'blocked') events.push({ ts: lastTs, type: 'blocked', text: '被阻碍，需要你处理：' + short(lastText.replace(/^[\s\S]*?被阻碍[:：]/, '').trim(), 160) });
+  if (status === 'blocked') events.push({ ts: lastTs, type: 'blocked', text: '被阻碍，需要你处理：' + short(reply.blocked, 160) });
   if (status === 'question') events.push({ ts: lastTs, type: 'question', text: '等你做选择：' + options.map((x, i) => `${i + 1}. ${x}`).join('；') });
-  if (status === 'done') events.push({ ts: lastTs, type: 'done', text: '这一轮完成了' });
+  if (status === 'done') events.push(handoff
+    ? { ts: lastTs, type: 'handoff', text: '完成，有事交给总指挥：' + handoff }
+    : { ts: lastTs, type: 'done', text: '这一轮完成了' });
 
   let rawText = raw.join('\n');
   const rawSize = Buffer.byteLength(rawText);
   if (rawText.length > 48000) rawText = rawText.slice(-48000);
-  const result = { events: events.slice(-300), status, options, current, tokens, transcript: file, result: lastText, endedAt: status === 'running' ? null : lastTs, raw: rawText, rawSize };
-  cache.set(file, { size: st.size, mtime: st.mtimeMs, result });
+  const result = { events: events.slice(-300), status, options, handoff, current, tokens, transcript: file, result: lastText, endedAt: status === 'running' ? null : lastTs, raw: rawText, rawSize };
+  const expires = status === 'running' ? st.mtimeMs + (lastKind === 'assistant-text' ? 8000 : 15 * 60000) : Infinity;
+  cache.set(file, { size: st.size, mtime: st.mtimeMs, expires, result });
   return result;
 }
 

@@ -213,6 +213,7 @@ function makeTile(a) {
       <div class="tele"><div class="activity"><span class="t-spark"></span><span class="t-last"></span></div><span class="chip"><span class="pulse"></span><span class="chip-text"></span></span><span class="t-actions"></span></div>
     </header>
     <div class="now"><span class="now-k"></span><span class="now-text"></span></div>
+    <div class="t-handoff"></div>
     <div class="t-task"></div>
     <div class="t-body"><ol class="t-log"></ol><div class="t-term"></div><button class="t-jump" hidden>有新动态 ↓</button></div>
     <div class="t-children" role="group" aria-label="子助手"></div>
@@ -229,7 +230,7 @@ function makeTile(a) {
   return el;
 }
 
-const MARK = { say: '“', act: '·', warn: '!', done: '✓', blocked: '▲', question: '●', error: '×', stopped: '■', user: '›' };
+const MARK = { say: '“', act: '·', warn: '!', done: '✓', handoff: '✓', blocked: '▲', question: '●', error: '×', stopped: '■', user: '›' };
 function eventRow(ev, fresh) {
   const li = document.createElement('li');
   li.className = `ev k-${ev.type}${fresh ? ' new' : ''}`;
@@ -371,6 +372,9 @@ function updateTile(run, a, children) {
   const cur = plain(a.current || '');
   if ($('.now-text', now).textContent !== cur) { $('.now-text', now).textContent = cur; $('.now-text', now).title = cur; }
   setText('.t-task', a.task ? `任务：${a.task}` : '');
+  const handoff = a.status === 'done' && a.handoff ? '有事交给总指挥：' + plain(a.handoff) : '';
+  setText('.t-handoff', handoff);
+  $('.t-handoff', el).title = handoff;
 
   // 大白话记录：只追加新的
   const log = $('.t-log', el);

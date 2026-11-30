@@ -3,6 +3,7 @@ const { app, BrowserWindow, ipcMain, Notification, shell } = require('electron')
 const { readSession } = require('./transcript');
 const { diagnose, includeChildActivity } = require('./diagnose');
 const { markAgentDone } = require('../mark-done.cjs');
+const { resolveCompletedChildren } = require('../agy-child-status.cjs');
 const { foldedNames, setFolded } = require('../fold.cjs');
 const { listAgents, setAgent, addCustomAgent, removeCustomAgent, commandResumeNotice } = require('../agents.cjs');
 const path = require('path');
@@ -62,7 +63,6 @@ function loadAgents(runDir) {
       }
       return { ...meta, ...s, rawMtime: tm, _mtime: tm };
     }
-    if (meta.status === 'running' && !alive(meta.pid)) meta.status = 'interrupted';
     const eventsFile = path.join(d, 'events.jsonl');
     const rawFile = path.join(d, 'raw.log');
     const events = readLines(eventsFile).slice(-300);
@@ -74,7 +74,11 @@ function loadAgents(runDir) {
     try { result = fs.readFileSync(path.join(d, 'result.md'), 'utf8'); } catch {}
     return { ...meta, events, result, ...readRawTail(rawFile), _mtime: updated };
   }).filter(Boolean).sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
-  return includeChildActivity(agents);
+  const resolved = resolveCompletedChildren(agents);
+  for (const a of resolved) {
+    if (a.agent !== 'claude-session' && a.status === 'running' && !alive(a.pid)) a.status = 'interrupted';
+  }
+  return includeChildActivity(resolved);
 }
 
 function loadRun(id, withVendorInfo = true) {
@@ -259,6 +263,7 @@ function scanForNotifications(first) {
       seen.set(key, a.events.length);
       if (first || prev === undefined || a.events.length < prev) continue;
       for (const ev of a.events.slice(prev)) {
+        if (ev.silent || ev.type === 'handoff') continue;
         const title = { warn: `${a.name} 可能跑偏了`, blocked: `${a.name} 被阻碍，需要你处理`, question: `${a.name} 等你做选择`, done: `${a.name} 完成了`, error: `${a.name} 出错了` }[ev.type];
         if (!recorder && title && Notification.isSupported()) new Notification({ title, body: ev.text, silent: true }).show();
         if (['warn', 'blocked', 'question', 'error'].includes(ev.type)) want('attention');

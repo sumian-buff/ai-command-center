@@ -12,6 +12,7 @@ const parentId = 'a11abe1b-4441-4e75-b024-72d3699796aa'
 const subId = '61321a2e-7119-44e2-8af4-6dec8de12a4e'
 const name = '主助手'
 const prompt = '请检查第一行\n以及带“引号”的第二行。'
+const samples = JSON.parse(fs.readFileSync(new URL('./fixtures/handoff-samples.json', import.meta.url)))
 
 function lines(file) {
   if (!fs.existsSync(file)) return []
@@ -157,21 +158,81 @@ test('真实片段：创建回执先登记、持续读追加动作、匹配回�
 })
 
 for (const scenario of ['early-result', 'crash']) {
-  test(scenario === 'early-result' ? '成功 result 早于子助手回报，主助手与未回报条目标为被阻碍' : '进程出错时结束正在运行的子助手条目', async t => {
+  test(scenario === 'early-result' ? '主助手成功时收好尚在运行的子卡片，保留回报缺失的说明' : '进程出错时结束正在运行的子助手条目', async t => {
     const h = sandbox(t)
     const done = h.run(scenario)
     await until('子助手开始', () => h.sub()?.status === 'running')
     h.gate('after-create')
-    await exitIs(done, 1)
-    const status = scenario === 'early-result' ? 'blocked' : 'failed'
+    await exitIs(done, scenario === 'early-result' ? 0 : 1)
+    const status = scenario === 'early-result' ? 'done' : 'failed'
     assert.equal(h.meta().status, status)
     assert.equal(h.sub().status, status)
     if (scenario === 'early-result') {
-      assert.match(h.result(), /子助手/)
-      assert.ok(h.events().some(e => e.type === 'blocked' && e.text.includes('子助手')))
+      assert.equal(h.result(), '已派工。')
+      assert.equal(h.sub().current, '主助手已完成，子助手记录到此为止')
+      assert.equal(h.events(h.sub().name).at(-1).silent, true)
     }
   })
 }
+
+test('agy 遇到授权阻碍后续聊，正式任务完成才收起上轮尚未回报的子助手', async t => {
+  const h = sandbox(t)
+  const sample = samples['20261122-xhs-research']
+  const finalFile = path.join(h.work, 'final.txt')
+  fs.writeFileSync(finalFile, '被阻碍：' + sample.blocked)
+  h.gate('after-create')
+  await exitIs(h.run('early-result', 'agy', ['--browser']), 1)
+  const child = h.sub()
+  assert.equal(h.meta().status, 'blocked')
+  assert.equal(child.current, sample.childEvent.text)
+
+  const { delivery, handoff } = samples['20261126-style-wall']
+  fs.writeFileSync(finalFile, delivery + '\n\n交给总指挥：' + handoff)
+  await exitIs(h.resume('simple'), 0)
+  assert.equal(h.meta().handoff, handoff)
+  assert.equal(h.sub().status, 'done')
+  assert.equal(h.events(child.name).at(-1).text, '主助手已完成，子助手记录到此为止')
+  await exitIs(h.resume('simple'), 0)
+  assert.equal(h.events(child.name).filter(e => e.type === 'done').length, 1)
+})
+
+for (const agent of ['codex', 'claude']) {
+  test(agent + ' 的最终交接显示在调度结果和状态汇总，续聊会更新交接事项', async t => {
+    const h = sandbox(t)
+    const { delivery, handoff } = samples['20261126-gen-test']
+    const file = path.join(h.work, 'final.txt')
+    fs.writeFileSync(file, delivery + '。总结里曾提到被阻碍：提交受限。\n\n交给总指挥：' + handoff)
+    const { code, output } = await h.run('simple', agent)
+    assert.equal(code, 0, output)
+    assert.ok(output.includes('【有事交给总指挥】\n' + handoff))
+    assert.equal(h.meta().status, 'done')
+    assert.equal(h.meta().handoff, handoff)
+    assert.equal(h.events().at(-1).type, 'handoff')
+    assert.equal(h.events().at(-1).text, '完成，有事交给总指挥：' + handoff)
+    await exitIs(h.cli('fold', ['--run', 'case', '--name', name]), 0)
+    assert.ok((await h.cli('status')).output.includes('有事交给总指挥：' + handoff))
+    fs.writeFileSync(file, '本轮提到被阻碍：仅用于说明之前的权限问题。')
+    await exitIs(h.resume('simple'), 0)
+    assert.equal(h.meta().handoff, undefined)
+    assert.equal(h.events().at(-1).type, 'done')
+  })
+}
+
+test('status 能直接从 Claude 侧边栏会话取出本轮交接事项', async t => {
+  const h = sandbox(t)
+  fs.mkdirSync(path.join(h.work, 'app'))
+  fs.copyFileSync(path.join(repo, 'app', 'transcript.js'), path.join(h.work, 'app', 'transcript.js'))
+  const transcript = path.join(h.work, 'session.jsonl')
+  const { handoff } = samples['20261126-style-wall']
+  const ts = new Date(Date.now() - 10000)
+  fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: ts.toISOString(),
+    message: { content: [{ type: 'text', text: '交给总指挥：' + handoff }] } }))
+  fs.utimesSync(transcript, ts, ts)
+  seedAgent(h, { name, agent: 'claude-session', status: 'running', startedAt: ts, transcript })
+  const { code, output } = await h.cli('status')
+  assert.equal(code, 0, output)
+  assert.ok(output.includes('完成｜现在：这一轮完成了｜有事交给总指挥：' + handoff))
+})
 
 test('停止主助手会结束模拟进程和正在运行的子助手', async t => {
   const h = sandbox(t)

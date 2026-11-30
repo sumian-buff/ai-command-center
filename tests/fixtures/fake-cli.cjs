@@ -7,6 +7,7 @@ const assert = require('node:assert/strict')
 const [agent, ...args] = process.argv.slice(2)
 const work = process.cwd()
 const scenario = process.env.FAKE_SCENARIO
+const reply = (fallback) => fs.existsSync('final.txt') ? fs.readFileSync('final.txt', 'utf8') : fallback
 const parentId = 'a11abe1b-4441-4e75-b024-72d3699796aa'
 const subId = '61321a2e-7119-44e2-8af4-6dec8de12a4e'
 const journal = (entry) => fs.appendFileSync(path.join(work, 'wire.jsonl'), JSON.stringify({ pid: process.pid, ...entry }) + '\n')
@@ -41,7 +42,8 @@ function agyResult(status, response) {
 }
 async function agyTurn(content) {
   send({ event: 'init', conversation_id: parentId })
-  if (content === '/browser' || scenario === 'simple') return agyResult('SUCCESS', '收到。')
+  if (content === '/browser') return agyResult('SUCCESS', '收到。')
+  if (scenario === 'simple') return agyResult('SUCCESS', reply('收到。'))
   if (scenario === 'error-result') return agyResult('ERROR', '执行失败')
   const [created, dispatchReply, report, finalReply] = fixture('main.jsonl')
   const [first, next, final] = fixture('sub.jsonl')
@@ -56,7 +58,7 @@ async function agyTurn(content) {
     journal({ grandchild: grandchild.pid })
   }
   await gate('after-create')
-  if (scenario === 'early-result') return agyResult('SUCCESS', '已派工。')
+  if (scenario === 'early-result') return agyResult('SUCCESS', reply('已派工。'))
   if (scenario === 'crash') process.exit(7)
   append(parentId, dispatchReply)
   sendSteps(3)
@@ -84,12 +86,12 @@ function otherTurn(input) {
   journal({ agent, args, input })
   if (agent === 'codex') {
     send({ type: 'thread.started', thread_id: parentId })
-    send({ type: 'item.completed', item: { type: 'agent_message', text: 'Codex 测试回复' } })
+    send({ type: 'item.completed', item: { type: 'agent_message', text: reply('Codex 测试回复') } })
     send({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 1, output_tokens: 2 } })
   } else {
     const session = args[args.indexOf(args.includes('--resume') ? '--resume' : '--session-id') + 1]
     send({ type: 'assistant', session_id: session, message: { content: [{ type: 'text', text: 'Claude 测试回复' }] } })
-    send({ type: 'result', result: 'Claude 测试回复', usage: { input_tokens: 9, output_tokens: 2 } })
+    send({ type: 'result', result: reply('Claude 测试回复'), usage: { input_tokens: 9, output_tokens: 2 } })
   }
 }
 

@@ -374,6 +374,8 @@ body.cool .now-text { font-size: 14px; }
 .h-block { background: var(--st-block-hero); } .h-block::before { background: var(--st-block); } .h-block .now-k { color: var(--st-block); }
 .h-done { background: var(--st-done-hero); } .h-done::before { background: var(--st-done); } .h-done .now-k { color: var(--st-done); }
 .t-task { flex: none; padding: 0 16px 4px; font-size: 11.5px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t-handoff { flex: none; padding: 3px 16px 6px; font-size: 12px; color: var(--ink-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t-handoff:empty { display: none; }
 body.cool .t-task { display: none; }
 
 /* 动态记录 */

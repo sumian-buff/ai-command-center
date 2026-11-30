@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { sectionHeading } from './reply-status.cjs';
 
 // npm 的标准启动器和只转发一条命令的脚本可以直接启动真正的程序。
 // 只识别完整的转发脚本，以免跳过其他批处理脚本里的初始化操作。
@@ -96,6 +97,7 @@ function messageText(value) {
 export function createCommandEvents(agent, { emit, raw, setConv, checkWrite, checkUrl }) {
   const pattern = agent.sessionPattern ? new RegExp(agent.sessionPattern) : null;
   let paragraph = [];
+  let readingSections = false;
   let afterBlank = false;
   let explicitFinal = '';
   const state = { get finalText() { return explicitFinal || paragraph.join('\n'); }, error: '', onLine };
@@ -103,13 +105,12 @@ export function createCommandEvents(agent, { emit, raw, setConv, checkWrite, che
   function remember(text) {
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) { afterBlank = true; continue; }
-      if (/^\s*(?:被阻碍|需要你选择)[:：]/.test(line)) {
+      if (!readingSections && sectionHeading.test(line)) {
+        // 普通文本没有 final 事件。从收尾标签开始保留整个回复，避免后面的段落覆盖求助。
         paragraph = [];
+        readingSections = true;
       } else if (afterBlank) {
-        const heading = paragraph[0]?.trim() || '';
-        const option = /^\s*(?:[-*]\s*)?\d+[.、)）]/.test(line);
-        if ((/^需要你选择[:：]/.test(heading) && option) ||
-            (paragraph.length === 1 && /^被阻碍[:：]$/.test(heading))) paragraph.push('');
+        if (readingSections) paragraph.push('');
         else paragraph = [];
       }
       paragraph.push(line);
@@ -172,8 +173,12 @@ export function createCommandEvents(agent, { emit, raw, setConv, checkWrite, che
     if ((type === 'result' || type === 'final') && message) {
       explicitFinal = message;
     } else if (!explicitFinal) {
-      if (event) afterBlank = true; // Each JSON message is a distinct paragraph.
-      remember(text);
+      if (event) {
+        // JSON 消息有明确边界，完整保留同一条消息内的所有段落。
+        paragraph = [text];
+        readingSections = false;
+        afterBlank = true;
+      } else remember(text);
     }
   }
   return state;

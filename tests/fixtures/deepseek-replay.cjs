@@ -20,6 +20,10 @@ async function replay() {
   const send = (event) => process.stdout.write(JSON.stringify(event) + '\n');
   send({ type: 'session', sessionId, cwd: process.cwd() });
   switch (process.env.DSH_TEST_SCENARIO) {
+    case 'handoff':
+      send({ type: 'tool_result', status: 'error', error: { code: 'FS_SANDBOX_DENIED' } });
+      send({ type: 'final', sessionId, text: fs.readFileSync(path.join(root, 'final.txt'), 'utf8'), reason: { kind: 'completed' } });
+      return;
     case 'login':
       send({ type: 'error', message: 'ACCOUNT_SIGN_IN_REQUIRED' });
       process.exitCode = 1;

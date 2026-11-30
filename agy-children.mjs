@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { missingReport, childCompletion } from './agy-child-status.cjs';
 
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const validId = new RegExp(`^${uuid}$`, 'i');
@@ -80,7 +81,7 @@ function appendEvent(dir, type, text) {
 }
 
 const endLabels = {
-  done: '已向主助手回报', stopped: '已随主助手停止', blocked: '被阻碍，子助手尚未回报', failed: '主助手出错，子助手已中断',
+  done: '已向主助手回报', stopped: '已随主助手停止', blocked: missingReport, failed: '主助手出错，子助手已中断',
 };
 
 function endChild(dir, meta, status, reason, writeJSON) {
@@ -305,8 +306,20 @@ export function createAgyChildren({ dir, meta, describeTool, writeJSON, cleanTex
     for (const c of children) if (c.meta.status === 'running') readChild(c);
   }
 
-  function finish(status, reason) {
+  function finish(status) {
     poll();
+    if (status === 'done' && !stopped()) {
+      // 续聊时，上轮未回报的子助手可能没有再被派活。以磁盘现状为准，保留已验收的记录。
+      const parent = { ...meta, status, endedAt: meta.endedAt || now() };
+      for (const child of childMetas(dir)) {
+        const event = childCompletion(parent, child);
+        if (!event) continue;
+        const childDir = path.join(agents, child.name);
+        fs.appendFileSync(path.join(childDir, 'events.jsonl'), JSON.stringify(event) + '\n');
+        writeJSON(path.join(childDir, 'meta.json'), { ...child, status: 'done', endedAt: event.ts, current: event.text });
+      }
+      return;
+    }
     for (const c of children) {
       if (stopped()) {
         // stop 命令也可能已写完，不能重复记一遍停止事件。
@@ -314,9 +327,9 @@ export function createAgyChildren({ dir, meta, describeTool, writeJSON, cleanTex
         if (saved.status === 'stopped') continue;
         endChild(c.dir, c.meta, 'stopped', null, writeJSON);
       } else {
-        endChild(c.dir, c.meta, status, reason, writeJSON);
+        endChild(c.dir, c.meta, status === 'question' ? 'blocked' : status, null, writeJSON);
       }
     }
   }
-  return { handleStep, poll, finish, runningNames: () => children.filter(c => c.meta.status === 'running').map(c => c.meta.name) };
+  return { handleStep, poll, finish };
 }

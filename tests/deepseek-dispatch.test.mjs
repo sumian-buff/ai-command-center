@@ -90,6 +90,19 @@ test('DeepSeek 离线调度：按只读权限从标准输入接收任务，接�
   assert.equal(fs.readFileSync(path.join(h.card, 'result.md'), 'utf8'), '整理完毕。');
 });
 
+test('DeepSeek 的成功交接保留最终回复，先前单项工具的权限错误不会改成阻碍', async t => {
+  const h = setup(t);
+  const { delivery, handoff } = JSON.parse(fs.readFileSync(new URL('./fixtures/handoff-samples.json', import.meta.url)))['20261126-gen-test'];
+  const text = delivery + '。\n\n交给总指挥：' + handoff;
+  fs.writeFileSync(path.join(h.root, 'final.txt'), text);
+  const { code, output } = await h.launch('handoff');
+  assert.equal(code, 0, output);
+  assert.equal(h.meta().status, 'done');
+  assert.equal(h.meta().handoff, handoff);
+  assert.equal(h.events().at(-1).type, 'handoff');
+  assert.equal(fs.readFileSync(path.join(h.card, 'result.md'), 'utf8'), text);
+});
+
 for (const [scenario, status, event, reason] of [
   ['truncated', 'failed', 'error', /没有返回完整/],
   ['login', 'blocked', 'blocked', /被阻碍：.*登录/],
