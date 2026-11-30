@@ -52,15 +52,22 @@
       changed = true;
       if (r.projectKey) {
         const p = projects().find((x) => x.key === r.projectKey);
-        if (p) { p.runs.unshift(r.id); continue; }
+        // 项目有新任务：如果项目被归档了，自动放回列表并展开，否则新任务会被藏进「已归档」里看不到
+        if (p) { p.runs.unshift(r.id); p.archived = false; p.collapsed = false; continue; }
         const mateIdx = layout.nodes.findIndex((n) => n.type === 'run' && !layout.manual[n.id] && runsById[n.id] && runsById[n.id].projectKey === r.projectKey);
         if (mateIdx >= 0) {
           const mate = layout.nodes[mateIdx];
-          layout.nodes.splice(mateIdx, 1, { type: 'project', id: 'p' + Date.now() + Math.random().toString(36).slice(2, 6), name: r.projectName || '新项目', key: r.projectKey, runs: [r.id, mate.id], pinned: !!mate.pinned, archived: !!mate.archived, collapsed: false });
+          layout.nodes.splice(mateIdx, 1, { type: 'project', id: 'p' + Date.now() + Math.random().toString(36).slice(2, 6), name: r.projectName || '新项目', key: r.projectKey, runs: [r.id, mate.id], pinned: !!mate.pinned, archived: false, collapsed: false });
           continue;
         }
       }
       layout.nodes.unshift({ type: 'run', id: r.id, pinned: false, archived: false });
+    }
+    // 已归档的项目或任务里又有助手在运行（例如旧任务被叫回来接着干），也放回列表
+    for (const n of layout.nodes) {
+      if (!n.archived) continue;
+      const ids2 = n.type === 'project' ? n.runs : [n.id];
+      if (ids2.some((id) => runsById[id] && runsById[id].running)) { n.archived = false; if (n.type === 'project') n.collapsed = false; changed = true; }
     }
     if (changed) save();
   }
